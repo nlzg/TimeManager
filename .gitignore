@@ -13,6 +13,9 @@ dist/
 build/
 _pack_backup/
 
+# 构建中间目录里的重复安装包副本（成品在仓库根目录）
+_installer_build/时间管理_安装包.exe
+
 # Python 缓存
 __pycache__/
 *.py[cod]

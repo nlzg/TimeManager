@@ -1,9 +1,9 @@
-"""选择今日任务窗口。
+﻿"""选择今日任务窗口。
 
 左栏按剩余时间（任务库最后一列 NextDueTime）升序展示任务库任务，
 点「添加」把任务加入右侧今日任务栏，并即时写回 TodayTasks.csv。
 点「取消添加」则从右栏和 CSV 中移除。
-右上角实时显示：今日剩余时间 = 24 小时 − 固定任务耗时 − 今日任务耗时。
+右上角实时显示：今日剩余时间 = 24 小时 − 固定任务耗时 − 今日任务耗时 − 今日已完成耗时。
 
 用法：
     python SelectTodayTasks.py
@@ -13,6 +13,7 @@ import csv
 import ctypes
 import io
 import re
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -44,7 +45,17 @@ BASE_DIR = Path(__file__).resolve().parent
 LIB_CSV = BASE_DIR.parent / "TaskLibrary" / "TaskList.csv"
 TODAY_CSV = BASE_DIR / "TodayTasks.csv"
 FIXED_CSV = BASE_DIR / "FixedTasks.csv"
-DONE_MINUTES_PATH = BASE_DIR.parent / "done_minutes.txt"
+
+sys.path.insert(0, str(BASE_DIR.parent / "TaskLibrary"))
+from repeat_utils import (  # noqa: E402
+    I_DUE, I_NAME, I_TIME, I_TYPE, logical_today, read_done_minutes,
+    status_days, status_text, upgrade_rows,
+)
+
+from pathlib import Path as _Path
+import sys as _sys
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
 
 TODAY_TOTAL_MIN = 24 * 60
 
@@ -83,7 +94,7 @@ def read_rows(path):
     if not path.exists():
         return []
     raw = path.read_bytes()
-    return list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    return list(csv.reader(io.StringIO(decode_csv_bytes(raw))))
 
 
 def write_rows(path, rows):
@@ -95,16 +106,20 @@ def write_rows(path, rows):
 
 
 def load_library():
-    """读取任务库，按剩余时间（最后一列）升序返回。"""
+    """读取任务库，按下次执行日期升序返回。"""
     tasks = []
-    for row in read_rows(LIB_CSV)[1:]:
-        if len(row) < 5 or not any(c.strip() for c in row):
+    for row in upgrade_rows(read_rows(LIB_CSV))[1:]:
+        if not any(c.strip() for c in row):
             continue
-        try:
-            remain = float(row[4])
-        except ValueError:
-            remain = float("inf")
-        tasks.append({"name": row[0].strip(), "time": row[1].strip(), "remain": remain})
+        due = row[I_DUE].strip()
+        tasks.append({
+            "name": row[I_NAME].strip(),
+            "time": row[I_TIME].strip(),
+            "repeat": row[I_TYPE].strip(),
+            "due": due,
+            "remain": status_days(due),
+            "status": status_text(due),
+        })
     tasks.sort(key=lambda t: t["remain"])
     return tasks
 
@@ -130,16 +145,7 @@ def load_fixed_minutes():
 
 def load_done_minutes():
     """读取今日已完成任务的耗时（分钟），跨天自动归零。"""
-    import json
-    from datetime import date
-    today = date.today().isoformat()
-    try:
-        data = json.loads(DONE_MINUTES_PATH.read_text(encoding="utf-8"))
-        if data.get("date") == today:
-            return float(data.get("minutes", 0))
-    except (OSError, ValueError, TypeError):
-        pass
-    return 0.0
+    return read_done_minutes().get(logical_today(), 0.0)
 
 
 def save_today(tasks):
@@ -155,7 +161,8 @@ class ScrollList(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
         canvas = tk.Canvas(self, highlightthickness=0)
-        scroll = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        from ui_theme import create_scrollbar
+        scroll = create_scrollbar(self, canvas)
         self.body = ttk.Frame(canvas)
         self.body.bind(
             "<Configure>",
@@ -165,6 +172,8 @@ class ScrollList(ttk.Frame):
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+        from ui_theme import bind_mousewheel
+        bind_mousewheel(canvas, self.body)
 
 
 class App:
@@ -221,6 +230,13 @@ class App:
                 + load_done_minutes())
         return TODAY_TOTAL_MIN - used
 
+    def reload(self):
+        """由主窗口在激活时调用：重读全部快照并刷新。"""
+        self.library = load_library()
+        self.today = load_today()
+        self.fixed_min = load_fixed_minutes()
+        self.render()
+
     def render(self):
         self.remain_var.set(format_duration(self.compute_remain()))
 
@@ -237,14 +253,8 @@ class App:
             time_lbl = ttk.Label(row, text=t["time"], width=8, anchor="w",
                                  font=("Microsoft YaHei", 13))
             time_lbl.pack(side="left")
-            if overdue:
-                remain_text = f"已逾期 {-t['remain']:g} 天"
-            elif urgent:
-                remain_text = "必须完成"
-            else:
-                remain_text = f"剩余 {t['remain']:g}"
             remain_lbl = ttk.Label(
-                row, text=remain_text, width=10, anchor="w",
+                row, text=t["status"] or "—", width=12, anchor="w",
                 foreground=("#d32f2f" if urgent else "#666666"),
                 font=("Microsoft YaHei", 13),
             )
@@ -273,14 +283,31 @@ class App:
                 row, text="取消添加", command=lambda task=t: self.remove_task(task),
             ).pack(side="right")
 
+    def _reload_today(self):
+        """写回前重读 CSV，避免主窗口跨天清空后这里把旧任务写回去。"""
+        rows = read_rows(TODAY_CSV)
+        out = []
+        for r in rows[1:]:
+            if len(r) >= 2 and r[0].strip():
+                out.append({"name": r[0].strip(), "time": r[1].strip()})
+        self.today = out
+
     def add_task(self, task):
+        # 写回前确认任务库里仍有该任务（可能已被编辑库改名/删除）。
+        current_names = {t["name"] for t in load_library()}
+        if task["name"] not in current_names:
+            self.reload()
+            return
+        self._reload_today()
         if any(x["name"] == task["name"] for x in self.today):
+            self.render()
             return
         self.today.append({"name": task["name"], "time": task["time"]})
         save_today(self.today)
         self.render()
 
     def remove_task(self, task):
+        self._reload_today()
         self.today = [x for x in self.today if x["name"] != task["name"]]
         save_today(self.today)
         self.render()
@@ -293,6 +320,7 @@ class App:
 
 def main():
     root = tk.Tk()
+    apply_ttk_theme(root)
     root.withdraw()
     App(root)
     root.update_idletasks()

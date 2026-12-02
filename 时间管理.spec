@@ -5,7 +5,7 @@ a = Analysis(
     ['MainWindow.py'],
     pathex=[],
     binaries=[],
-    datas=[('app.ico', '.'), ('app.png', '.'), ('TaskLibrary', 'TaskLibrary'), ('DailyTasks', 'DailyTasks')],
+    datas=[('app.ico', '.'), ('app.png', '.'), ('warm_light.json', '.'), ('ui_theme.py', '.'), ('TaskLibrary', 'TaskLibrary'), ('DailyTasks', 'DailyTasks'), ('WishList', 'WishList'), ('DoneOnceTasks.csv', '.'), ('timer_config.json', '.'), ('last_clear.txt', '.'), ('done_minutes.txt', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

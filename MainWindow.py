@@ -1,4 +1,4 @@
-"""主窗口。
+﻿"""主窗口。
 
 左侧菜单可打开三个功能窗口，并可集中设置悬浮倒计时的字体、字号、颜色、
 置顶、透明度与点击穿透；右侧「今日任务」栏读取 DailyTasks/TodayTasks.csv。
@@ -89,10 +89,18 @@ def app_dir():
 BASE_DIR = app_dir()
 TODAY_CSV = BASE_DIR / "DailyTasks" / "TodayTasks.csv"
 LIB_CSV = BASE_DIR / "TaskLibrary" / "TaskList.csv"
-FILL_SCRIPT = BASE_DIR / "TaskLibrary" / "fill_next_due.py"
+DONE_CSV = BASE_DIR / "DoneOnceTasks.csv"
 CONFIG_PATH = BASE_DIR / "timer_config.json"
 LAST_CLEAR_PATH = BASE_DIR / "last_clear.txt"
 DONE_MINUTES_PATH = BASE_DIR / "done_minutes.txt"
+
+sys.path.insert(0, str(BASE_DIR / "TaskLibrary"))
+from repeat_utils import (  # noqa: E402
+    I_DUE, I_FREQ, I_LAST, I_NAME, I_TIME, I_TYPE,
+    JOIN_NO, generate_timeline, is_valid_day_boundary, logical_today,
+    normalize_day_boundary, normalize_type, read_done_minutes, recalc_rows,
+    upgrade_rows,
+)
 
 DEFAULT_CONFIG = {
     "font_family": "华文琥珀",
@@ -101,6 +109,7 @@ DEFAULT_CONFIG = {
     "alpha": 1.0,
     "topmost": True,
     "clickthrough": False,
+    "day_boundary": "00:00",
 }
 
 # 显示名（中文） -> 实际字体名，只挑艺术风格字体
@@ -209,22 +218,29 @@ def load_config():
     for key in ("topmost", "clickthrough"):
         if not isinstance(cfg[key], bool):
             cfg[key] = DEFAULT_CONFIG[key]
+    cfg["day_boundary"] = normalize_day_boundary(cfg.get("day_boundary"))
     return cfg
 
 
 def save_config(cfg):
+    """原子写配置；返回是否成功。"""
     try:
-        CONFIG_PATH.write_text(
+        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+        tmp.write_text(
             json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        tmp.replace(CONFIG_PATH)
+        return True
     except OSError:
-        pass
+        return False
 
 
 WINDOWS = [
     ("编辑任务库", BASE_DIR / "TaskLibrary" / "EditTaskLibrary.py"),
     ("选择今日任务", BASE_DIR / "DailyTasks" / "SelectTodayTasks.py"),
     ("编辑固定任务", BASE_DIR / "DailyTasks" / "EditFixedTasks.py"),
+    ("已完成的不重复任务", BASE_DIR / "TaskLibrary" / "ViewDoneTasks.py"),
+    ("愿望清单", BASE_DIR / "WishList" / "WishList.py"),
 ]
 
 TIME_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(小时|分钟|秒|h|m|s)", re.I)
@@ -234,7 +250,8 @@ def read_rows():
     if not TODAY_CSV.exists():
         return [["TaskName", "RemainingTime"]]
     raw = TODAY_CSV.read_bytes()
-    rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    from ui_theme import decode_csv_bytes
+    rows = list(csv.reader(io.StringIO(decode_csv_bytes(raw))))
     return rows if rows else [["TaskName", "RemainingTime"]]
 
 
@@ -242,44 +259,65 @@ def write_rows(rows):
     write_csv(TODAY_CSV, rows)
 
 
-def load_done_minutes():
-    """读取今日已完成任务的耗时（分钟），跨天自动归零。"""
-    today = date.today().isoformat()
-    try:
-        data = json.loads(DONE_MINUTES_PATH.read_text(encoding="utf-8"))
-        if data.get("date") == today:
-            return float(data.get("minutes", 0))
-    except (OSError, ValueError, TypeError):
-        pass
-    return 0.0
+_cleared_today_in_process = None
+_clear_retry_today = None
 
 
-def add_done_minutes(minutes):
-    """累加今日已完成耗时。"""
-    total = load_done_minutes() + max(float(minutes), 0)
+def _write_clear_marker(today):
+    """尽力写 marker；失败时不抛异常。"""
     try:
-        DONE_MINUTES_PATH.write_text(
-            json.dumps({"date": date.today().isoformat(), "minutes": total}),
-            encoding="utf-8",
-        )
+        tmp = LAST_CLEAR_PATH.with_name(LAST_CLEAR_PATH.name + ".tmp")
+        tmp.write_text(today, encoding="utf-8")
+        tmp.replace(LAST_CLEAR_PATH)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def clear_today_if_new_day():
-    """跨天时清空今日任务：只在日期变化时才动手，每天最多一次。"""
-    today = date.today().isoformat()
+    """逻辑日前进时清空今日任务，每个逻辑日最多一次。
+
+    返回 True 表示「逻辑日已推进且今日任务已清空」，UI 应刷新。
+    marker 采用先写后清的两阶段：marker 写成功才清空任务，避免写失败后重启重复清空。
+    清空失败则把 marker 回滚为旧值，下次还能重试。
+    marker 损坏或读取失败时视为「未知」，只重写 marker 不清空任务，避免误删。
+    改日界线让逻辑日回退时不动任务也不改 marker。
+    """
+    global _cleared_today_in_process, _clear_retry_today
+    today = logical_today()
     try:
-        last = LAST_CLEAR_PATH.read_text(encoding="utf-8").strip()
-    except OSError:
-        last = ""
-    if last == today:
+        raw_last = LAST_CLEAR_PATH.read_text(encoding="utf-8").strip()
+        last = date.fromisoformat(raw_last).isoformat()
+    except (OSError, ValueError, TypeError):
+        last = None
+
+    # marker 无法确认：不清空任务，只重写 marker 为今天表示已处理。
+    if last is None:
+        _write_clear_marker(today)
         return False
-    write_rows([["TaskName", "RemainingTime"]])
+    if last > today:
+        return False
+
+    retrying = _clear_retry_today == today
+    if last == today and not retrying:
+        return False
+
+    # 本次进程已清过该逻辑日：不再重复清空。
+    if _cleared_today_in_process == today and not retrying:
+        return False
+
+    # 先写 marker：写失败就不清空，重启后仍会重试，但不会重复清空已清的任务。
+    if not _write_clear_marker(today):
+        return False
     try:
-        LAST_CLEAR_PATH.write_text(today, encoding="utf-8")
+        write_rows([["TaskName", "RemainingTime"]])
     except OSError:
-        pass
+        # 清空失败：回滚 marker；回滚也失败时置重试标志，绕过 last==today 拦截。
+        if not _write_clear_marker(last):
+            _clear_retry_today = today
+        return False
+    _cleared_today_in_process = today
+    _clear_retry_today = None
     return True
 
 
@@ -287,7 +325,8 @@ def read_csv(path):
     if not path.exists():
         return []
     raw = path.read_bytes()
-    return list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    from ui_theme import decode_csv_bytes
+    return list(csv.reader(io.StringIO(decode_csv_bytes(raw))))
 
 
 def write_csv(path, rows):
@@ -298,68 +337,83 @@ def write_csv(path, rows):
     tmp.replace(path)
 
 
-FREQ_RE = re.compile(r"^\s*(\d+)\s*([dwm])\s*$", re.I)
+def read_lib():
+    return upgrade_rows(read_csv(LIB_CSV))
 
 
-def parse_frequency(text):
-    m = FREQ_RE.fullmatch(str(text))
-    if not m:
-        return None
-    n = int(m.group(1))
-    unit = m.group(2).lower()
-    if unit == "d":
-        return timedelta(days=n)
-    if unit == "w":
-        return timedelta(weeks=n)
-    return timedelta(days=30 * n)
-
-
-def recalc_next_due(rows):
-    """按任务库规则内联重算 NextDueTime，不依赖外部脚本。"""
-    today = date.today()
-    out = [rows[0]] if rows else []
-    for row in rows[1:]:
-        if len(row) < 5 or not any(c.strip() for c in row):
-            continue
-        row = list(row)
-        try:
-            freq = parse_frequency(row[2])
-            last = date.fromisoformat(row[3].strip())
-            if freq is not None:
-                row[4] = str(((last + freq) - today).days)
-        except (ValueError, TypeError):
-            pass
-        out.append(row)
-    return out
+def write_lib(rows):
+    write_csv(LIB_CSV, rows)
 
 
 def refresh_next_due():
-    """按今天重算任务库 NextDueTime，有变化才写回，避免每天都显示过期一天的旧值。"""
-    lib = read_csv(LIB_CSV)
+    """按规则重算任务库 NextDueTime，有变化才写回。"""
+    lib = read_lib()
     if not lib:
         return
-    updated = recalc_next_due(lib)
+    updated = recalc_rows(lib)
     if updated != lib:
-        write_csv(LIB_CSV, updated)
+        write_lib(updated)
+
+
+def _read_done():
+    rows = read_csv(DONE_CSV)
+    if not rows or rows[0] != ["TaskName", "DoneDate"]:
+        rows = [["TaskName", "DoneDate"]]
+    return rows
 
 
 def complete_task(name):
-    """任务归零：从今日任务删除，累计已完成耗时，更新完成时间并重算剩余天数。"""
-    today = date.today().isoformat()
+    """任务完成：从今日任务移除、累计耗时。
+
+    不重复任务从任务库删除并移入 DoneOnceTasks.csv；
+    其余任务更新上次执行日为今天并重算下次执行日。
+    """
+    today = logical_today()
 
     rows = read_csv(TODAY_CSV)
     kept = [rows[0]] if rows else [["TaskName", "RemainingTime"]]
-    kept += [r for r in rows[1:] if not (len(r) >= 2 and r[0].strip() == name)]
+    removed = False
+    for r in rows[1:]:
+        if not removed and len(r) >= 2 and r[0].strip() == name:
+            removed = True
+            continue
+        kept.append(r)
     write_csv(TODAY_CSV, kept)
 
-    lib = read_csv(LIB_CSV)
+    lib = read_lib()
+    target = None
     for row in lib[1:]:
-        if len(row) >= 4 and row[0].strip() == name:
-            row[3] = today
-            add_done_minutes(parse_time(row[1]) / 60.0)
+        if row[I_NAME].strip() == name:
+            target = row
             break
-    if lib:
-        write_csv(LIB_CSV, recalc_next_due(lib))
+    if target is None:
+        return
+    all_minutes = read_done_minutes(DONE_MINUTES_PATH)
+    all_minutes[today] = all_minutes.get(today, 0.0) + max(parse_time(target[I_TIME]) / 60.0, 0)
+    try:
+        tmp = DONE_MINUTES_PATH.with_name(DONE_MINUTES_PATH.name + ".tmp")
+        tmp.write_text(
+            json.dumps(all_minutes, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        tmp.replace(DONE_MINUTES_PATH)
+    except OSError:
+        pass
+
+    if normalize_type(target[I_TYPE]) == "不重复":
+        done = _read_done()
+        if not any(r[0].strip() == name for r in done[1:] if len(r) >= 1):
+            done.append([name, today])
+        write_csv(DONE_CSV, done)
+        remove_at = next(
+            (i for i, r in enumerate(lib[1:], 1) if r[I_NAME].strip() == name), None
+        )
+        if remove_at is not None:
+            del lib[remove_at]
+    else:
+        target[I_LAST] = today
+        lib = recalc_rows(lib)
+    write_lib(lib)
 
 
 def parse_time(text):
@@ -406,7 +460,8 @@ class ScrollArea(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
         self.canvas = tk.Canvas(self, highlightthickness=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        from ui_theme import create_scrollbar
+        self.scrollbar = create_scrollbar(self, self.canvas)
         self.body = ttk.Frame(self.canvas)
         self.body.bind(
             "<Configure>",
@@ -416,6 +471,8 @@ class ScrollArea(ttk.Frame):
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
+        from ui_theme import bind_mousewheel
+        bind_mousewheel(self.canvas, self.body)
 
 
 class NumberWindow(tk.Toplevel):
@@ -508,6 +565,8 @@ class NumberWindow(tk.Toplevel):
             pass
 
     def tick(self):
+        if getattr(self, "_done", False):
+            return
         self.remaining -= 1
         if self.remaining <= 0:
             self.remaining = 0
@@ -677,28 +736,85 @@ class NumberWindow(tk.Toplevel):
 
 
 class TaskRow(tk.Frame):
-    def __init__(self, master, app, name, remain_text):
-        super().__init__(master, bg="#ffffff")
+    ROW_BG = "#FBFAF7"
+    INK = "#2E2B26"
+    MUTED = "#7C766A"
+
+    def __init__(self, master, app, name, remain_text, no_time=False):
+        super().__init__(master, bg=self.ROW_BG, highlightthickness=0)
         self.app = app
         self.name = name
         self.remaining = parse_time(remain_text)
+        self.total_seconds = self.remaining
         self.window = None
+        self.no_time = no_time
 
-        self.remain_var = tk.StringVar(value=remain_text)
-        tk.Label(self, text=name, width=12, anchor="w", bg="#ffffff",
-                 font=("Microsoft YaHei", 14)).pack(side="left", padx=6, pady=6)
-        tk.Label(self, textvariable=self.remain_var, width=11, anchor="w", bg="#ffffff",
-                 font=("Microsoft YaHei", 14)).pack(side="left", padx=6, pady=6)
-        self.btn = ctk.CTkButton(self, text="开始", width=70, height=34,
-                                 font=ctk.CTkFont(size=14, weight="bold"),
-                                 corner_radius=10, command=self.toggle)
-        self.btn.pack(side="right", padx=6, pady=6)
+        self.remain_var = tk.StringVar(value="不耗时" if no_time else remain_text)
+        # 按钮先 pack 抢占右侧，避免窗口变窄时被挤出可视区。
+        self.btn = ctk.CTkButton(
+            self, text="完成" if no_time else "开始", width=56, height=32,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            corner_radius=10, command=self.toggle,
+        )
+        self.btn.pack(side="right", padx=4, pady=6)
+        # 过长任务名截断显示，完整名称仍保留在 self.name（倒计时窗口用）。
+        shown_name = name if len(name) <= 8 else name[:7] + "…"
+        tk.Label(self, text=shown_name, width=9, anchor="w", bg=self.ROW_BG,
+                 fg=self.INK, font=("Microsoft YaHei UI", 13)).pack(
+            side="left", padx=6, pady=8)
+        self.remain_label = tk.Label(
+            self, textvariable=self.remain_var, width=6, anchor="w",
+            bg=self.ROW_BG, fg=self.MUTED,
+            font=("Microsoft YaHei UI", 12))
+        self.remain_label.pack(side="left", padx=4, pady=8)
+        self._refresh_remain_color()
+
+    def _refresh_remain_color(self):
+        """剩余时间配色：紧急(<10min)红、较紧(<1h)陶土、其余暖灰。"""
+        if self.no_time:
+            color = self.MUTED
+        elif self.remaining <= 600:
+            color = "#C0503E"
+        elif self.remaining <= 3600:
+            color = "#C4704A"
+        else:
+            color = self.MUTED
+        self.remain_label.configure(fg=color)
+
+    def is_running(self):
+        try:
+            return self.window is not None and self.window.winfo_exists() and not self.window._done
+        except (tk.TclError, AttributeError):
+            return False
+
+    def discard_window(self):
+        """丢弃倒计时窗口：取消定时器并销毁，但不把剩余时间写回 CSV。"""
+        window = self.window
+        self.window = None
+        if window is None:
+            return
+        self.app.on_timer_closed(window)
+        try:
+            if window.winfo_exists():
+                cancel = getattr(window, "_cancel_timers", None)
+                if cancel is not None:
+                    cancel()
+                window._done = True
+                window.destroy()
+        except (tk.TclError, AttributeError):
+            pass
+        self.app.on_dialog_closed()
+        self.btn.configure(text="开始")
 
     def toggle(self):
-        if self.window is not None and self.window.winfo_exists():
+        if self.no_time:
+            self.app.on_task_completed(self)
+            return
+        if self.is_running():
             self.window.pause()
         else:
             self.btn.configure(text="暂停")
+            self.total_seconds = self.remaining
             self.window = NumberWindow(
                 self.app.root, self.name, self.remaining, self.on_pause,
                 on_complete=self.on_complete,
@@ -714,14 +830,20 @@ class TaskRow(tk.Frame):
 
     def on_pause(self, remaining):
         self.remaining = remaining
+        self.total_seconds = remaining
         text = format_time(remaining)
-        self.remain_var.set(text)
-        self.btn.configure(text="开始")
+        # 先写回 CSV，确保进度不因 widget 已销毁而丢失。
+        self.app.update_csv(self.name, text)
+        try:
+            self.remain_var.set(text)
+            self._refresh_remain_color()
+            self.btn.configure(text="开始")
+        except tk.TclError:
+            pass
         window = self.window
         self.window = None
         self.app.on_timer_closed(window)
         self.app.on_dialog_closed()
-        self.app.update_csv(self.name, text)
 
     def on_complete(self):
         window = self.window
@@ -776,11 +898,12 @@ class TrayController:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("主窗口")
-        root.geometry("760x860")
+        root.title("时间管理")
+        root.geometry("940x700")
         self.rows_widgets = []
         self.active_dialogs = []
         self.active_timer = None
+        self._child_windows = {}
         cfg = load_config()
         self.timer_alpha = cfg["alpha"]
         self.timer_topmost = cfg["topmost"]
@@ -788,22 +911,41 @@ class App:
         self.font_family = cfg["font_family"]
         self.font_size = cfg["font_size"]
         self.font_color = cfg["color"]
+        self.day_boundary = cfg["day_boundary"]
         self._saved_config = self._current_config()
-        self._persist_job = None
         self.tray = None
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
-        left = ctk.CTkFrame(root, width=240, corner_radius=12)
-        left.pack(side="left", fill="y", padx=10, pady=10)
-        left.pack_propagate(False)
-        ctk.CTkLabel(left, text="窗口菜单", font=ctk.CTkFont(size=18, weight="bold")).pack(
-            anchor="w", pady=(16, 14), padx=14
+        header = ctk.CTkFrame(root, height=64, corner_radius=12, fg_color="#FFFFFF")
+        header.pack(side="top", fill="x", padx=10, pady=(10, 0))
+        header.pack_propagate(False)
+        week = "一二三四五六日"[date.fromisoformat(logical_today()).weekday()]
+        ctk.CTkLabel(
+            header, text="时间管理",
+            font=ctk.CTkFont(size=20, weight="bold"), text_color="#2E2B26",
+        ).pack(side="left", padx=18)
+        self.header_date_label = ctk.CTkLabel(
+            header, text=f"{logical_today()}  星期{week}  ·  把时间花在重要的事上",
+            font=ctk.CTkFont(size=13), text_color="#7C766A",
         )
+        self.header_date_label.pack(side="left", padx=6)
+        self._refresh_header_date()
+
+        left = ctk.CTkScrollableFrame(
+            root, width=264, corner_radius=12,
+            fg_color="#FFFFFF", scrollbar_button_color="#D9D3C6",
+            scrollbar_button_hover_color="#C4704A",
+        )
+        left.pack(side="left", fill="y", padx=10, pady=10)
+        ctk.CTkLabel(left, text="窗口菜单", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color="#C4704A").pack(anchor="w", pady=(10, 6), padx=16)
         for label, path in WINDOWS:
-            ctk.CTkButton(left, text=label, height=42,
-                          font=ctk.CTkFont(size=15), corner_radius=10,
+            ctk.CTkButton(left, text=label, height=36,
+                          font=ctk.CTkFont(size=14), corner_radius=10,
+                          fg_color="#F1EEE6", hover_color="#E6E1D6",
+                          text_color="#2E2B26",
                           command=lambda p=path: self.open_window(p)).pack(
-                fill="x", padx=12, pady=6
+                fill="x", padx=12, pady=2
             )
 
         self.autostart_switch = ctk.CTkSwitch(
@@ -812,108 +954,180 @@ class App:
         )
         if is_autostart_enabled():
             self.autostart_switch.select()
-        self.autostart_switch.pack(fill="x", padx=14, pady=(18, 0))
+        self.autostart_switch.pack(fill="x", padx=14, pady=(12, 0))
 
-        ctk.CTkLabel(left, text="数字窗口设置", font=ctk.CTkFont(size=18, weight="bold")).pack(
-            anchor="w", pady=(24, 10), padx=14
+        ctk.CTkLabel(left, text="日期设置", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color="#C4704A").pack(anchor="w", pady=(14, 6), padx=16)
+        boundary_row = ctk.CTkFrame(left, fg_color="transparent")
+        boundary_row.pack(fill="x", padx=12, pady=2)
+        self.boundary_entry = ctk.CTkEntry(
+            boundary_row, width=84, font=ctk.CTkFont(size=14), placeholder_text="HH:MM"
         )
+        self.boundary_entry.insert(0, self.day_boundary)
+        self.boundary_entry.pack(side="left")
+        self.boundary_entry.bind("<Return>", lambda e: self._apply_day_boundary())
+        ctk.CTkButton(
+            boundary_row, text="应用", width=56, height=32,
+            font=ctk.CTkFont(size=13), corner_radius=8,
+            command=self._apply_day_boundary,
+        ).pack(side="left", padx=6)
+        ctk.CTkLabel(
+            left, text="每天结束时间：填 04:00 表示次日凌晨 4 点前仍算今天",
+            font=ctk.CTkFont(size=11), text_color="#7C766A",
+            wraplength=232, justify="left",
+        ).pack(anchor="w", padx=14, pady=(2, 0))
+        self.boundary_hint = ctk.CTkLabel(
+            left, text="", font=ctk.CTkFont(size=11), text_color="#C0503E",
+            wraplength=232, justify="left",
+        )
+        self.boundary_hint.pack(anchor="w", padx=14, pady=(0, 0))
+
+        ctk.CTkLabel(left, text="数字窗口设置", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color="#C4704A").pack(anchor="w", pady=(14, 6), padx=16)
         self.top_switch = ctk.CTkSwitch(left, text="置顶", font=ctk.CTkFont(size=14),
                                         command=self._on_control)
         if self.timer_topmost:
             self.top_switch.select()
         else:
             self.top_switch.deselect()
-        self.top_switch.pack(fill="x", padx=14, pady=6)
+        self.top_switch.pack(fill="x", padx=14, pady=3)
         self.click_switch = ctk.CTkSwitch(left, text="点击穿透", font=ctk.CTkFont(size=14),
                                           command=self._on_control)
         if self.timer_clickthrough:
             self.click_switch.select()
         else:
             self.click_switch.deselect()
-        self.click_switch.pack(fill="x", padx=14, pady=6)
+        self.click_switch.pack(fill="x", padx=14, pady=3)
 
         ctk.CTkLabel(left, text="透明度（右=更透明）", font=ctk.CTkFont(size=13)).pack(
-            anchor="w", padx=14, pady=(12, 0)
+            anchor="w", padx=14, pady=(8, 0)
         )
         self.alpha_slider = ctk.CTkSlider(left, from_=0, to=100, command=self._on_control)
         self.alpha_slider.set(round((1.0 - self.timer_alpha) / (1.0 - MIN_ALPHA) * 100))
-        self.alpha_slider.pack(fill="x", padx=14, pady=6)
+        self.alpha_slider.pack(fill="x", padx=14, pady=4)
         self.alpha_value_label = ctk.CTkLabel(
             left, text=f"不透明度: {round(self.timer_alpha * 100)}%",
-            font=ctk.CTkFont(size=12), text_color="#9aa6cf",
+            font=ctk.CTkFont(size=12), text_color="#7C766A",
         )
-        self.alpha_value_label.pack(anchor="w", padx=14, pady=(0, 4))
+        self.alpha_value_label.pack(anchor="w", padx=14, pady=(0, 2))
 
-        ctk.CTkLabel(left, text="字体", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(12, 0))
+        ctk.CTkLabel(left, text="字体", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(8, 0))
         families = set(tkfont.families())
         self.font_options = [(label, fam) for label, fam in ART_FONTS if fam in families]
         self.font_labels = [label for label, _ in self.font_options]
         label_for = {fam: label for label, fam in self.font_options}
         if self.font_family not in label_for:
-            self.font_family = DEFAULT_CONFIG["font_family"]
+            # 配置里的字体在系统上不存在：回退到第一个可用字体，避免 KeyError 崩溃。
+            self.font_family = self.font_options[0][1] if self.font_options else "Consolas"
             self._persist()
         self.font_combo = ctk.CTkComboBox(
             left, values=self.font_labels, command=self._on_font, width=212
         )
-        self.font_combo.set(label_for[self.font_family])
-        self.font_combo.pack(fill="x", padx=14, pady=6)
+        self.font_combo.set(label_for.get(self.font_family, ""))
+        self.font_combo.pack(fill="x", padx=14, pady=4)
 
-        ctk.CTkLabel(left, text="字号", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(12, 0))
+        ctk.CTkLabel(left, text="字号", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(8, 0))
         self.size_slider = ctk.CTkSlider(left, from_=24, to=180, command=self._on_control)
         self.size_slider.set(self.font_size)
-        self.size_slider.pack(fill="x", padx=14, pady=6)
+        self.size_slider.pack(fill="x", padx=14, pady=4)
         self.size_value_label = ctk.CTkLabel(
             left, text=f"字号: {self.font_size}",
-            font=ctk.CTkFont(size=12), text_color="#9aa6cf",
+            font=ctk.CTkFont(size=12), text_color="#7C766A",
         )
-        self.size_value_label.pack(anchor="w", padx=14, pady=(0, 4))
+        self.size_value_label.pack(anchor="w", padx=14, pady=(0, 2))
 
-        ctk.CTkLabel(left, text="颜色", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(12, 0))
+        ctk.CTkLabel(left, text="颜色", font=ctk.CTkFont(size=13)).pack(anchor="w", padx=14, pady=(8, 0))
         self.color_preview = ctk.CTkLabel(
             left, text="00:00:00", text_color=self.font_color,
             font=ctk.CTkFont(family=self.font_family, size=22, weight="bold"),
         )
-        self.color_preview.pack(fill="x", padx=14, pady=(0, 6))
+        self.color_preview.pack(fill="x", padx=14, pady=(0, 3))
         ctk.CTkButton(left, text="选择颜色", height=34, font=ctk.CTkFont(size=14),
                       corner_radius=8, command=self._choose_color).pack(
-            fill="x", padx=14, pady=(0, 6)
+            fill="x", padx=14, pady=(0, 3)
         )
 
-        right = ctk.CTkFrame(root, corner_radius=12)
-        right.pack(side="right", fill="both", expand=True, padx=(6, 10), pady=10)
-        head = ctk.CTkFrame(right, fg_color="transparent")
+        middle = ctk.CTkFrame(root, corner_radius=12)
+        middle.pack(side="left", fill="both", expand=True, padx=(6, 3), pady=10)
+        head = ctk.CTkFrame(middle, fg_color="transparent")
         head.pack(fill="x", pady=(12, 10), padx=12)
-        ctk.CTkLabel(head, text="今日任务", font=ctk.CTkFont(size=22, weight="bold")).pack(side="left")
-        ctk.CTkButton(head, text="刷新", width=80, height=36,
-                      font=ctk.CTkFont(size=15), corner_radius=10,
+        ctk.CTkLabel(head, text="今日任务", font=ctk.CTkFont(size=20, weight="bold"),
+                     text_color="#2E2B26").pack(side="left")
+        ctk.CTkButton(head, text="刷新", width=72, height=32,
+                      font=ctk.CTkFont(size=13), corner_radius=8,
+                      fg_color="#F1EEE6", hover_color="#E6E1D6", text_color="#7C766A",
                       command=self.load_tasks).pack(side="right")
 
-        self.list = ScrollArea(right)
+        self.list = ScrollArea(middle)
         self.list.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.empty_hint = None
+
+        right = ctk.CTkFrame(root, width=380, corner_radius=12)
+        right.pack(side="right", fill="both", padx=(3, 10), pady=10)
+        right.pack_propagate(False)
+        tline_head = ctk.CTkFrame(right, fg_color="transparent")
+        tline_head.pack(fill="x", pady=(12, 10), padx=12)
+        ctk.CTkLabel(tline_head, text="时间轴", font=ctk.CTkFont(size=20, weight="bold"),
+                     text_color="#2E2B26").pack(side="left")
+        ctk.CTkButton(tline_head, text="刷新", width=64, height=32,
+                      font=ctk.CTkFont(size=13), corner_radius=8,
+                      fg_color="#F1EEE6", hover_color="#E6E1D6", text_color="#7C766A",
+                      command=self.load_timeline).pack(side="right")
+        self.timeline_list = ScrollArea(right)
+        self.timeline_list.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         clear_today_if_new_day()
         refresh_next_due()
         self.load_tasks()
+        self.load_timeline()
         self._schedule_daily_check()
+
+    def _refresh_header_date(self):
+        d = date.fromisoformat(logical_today())
+        week = "一二三四五六日"[d.weekday()]
+        try:
+            self.header_date_label.configure(
+                text=f"{d.isoformat()}  星期{week}  ·  把时间花在重要的事上"
+            )
+        except (tk.TclError, AttributeError):
+            pass
 
     def _schedule_daily_check(self):
         """每分钟检查是否跨天，跨天则清空今日任务、重算到期天数并刷新界面。"""
-        if clear_today_if_new_day():
-            refresh_next_due()
-            for d in list(self.active_dialogs):
+        try:
+            # 顶栏无条件刷新：逻辑日回退（改日界线或系统时钟调整）时也要更新显示。
+            self._refresh_header_date()
+            if clear_today_if_new_day():
                 try:
-                    if d.winfo_exists():
-                        d.destroy()
-                except (tk.TclError, AttributeError):
+                    refresh_next_due()
+                except (OSError, ValueError):
                     pass
-            self.active_dialogs = []
-            self.active_timer = None
-            for w in self.rows_widgets:
-                w.window = None
-                w.btn.configure(text="开始")
-            self.load_tasks()
-        self.root.after(60_000, self._schedule_daily_check)
+                for d in list(self.active_dialogs):
+                    try:
+                        if d.winfo_exists():
+                            cancel = getattr(d, "_cancel_timers", None)
+                            if cancel is not None:
+                                cancel()
+                            d._done = True
+                            d.destroy()
+                    except (tk.TclError, AttributeError):
+                        pass
+                self.active_dialogs = []
+                self.active_timer = None
+                for w in self.rows_widgets:
+                    try:
+                        w.window = None
+                        w.btn.configure(text="开始")
+                    except tk.TclError:
+                        pass
+                try:
+                    self.load_tasks()
+                    self.load_timeline()
+                except (OSError, ValueError, tk.TclError):
+                    pass
+        finally:
+            # 无论本次检查是否出错，都必须续期，否则跨天检查永久停止。
+            self.root.after(60_000, self._schedule_daily_check)
 
     def _current_config(self):
         return {
@@ -923,13 +1137,51 @@ class App:
             "alpha": self.timer_alpha,
             "topmost": self.timer_topmost,
             "clickthrough": self.timer_clickthrough,
+            "day_boundary": self.day_boundary,
         }
 
     def _persist(self):
         cfg = self._current_config()
         if cfg != self._saved_config:
-            save_config(cfg)
-            self._saved_config = cfg
+            if save_config(cfg):
+                self._saved_config = cfg
+            else:
+                # 写盘失败：不清空 _saved_config，退出时会再试一次。
+                # 界面保持用户所改，避免回滚内存却没回滚控件造成更大不一致。
+                pass
+
+    def _apply_day_boundary(self):
+        raw = self.boundary_entry.get().strip()
+        if not is_valid_day_boundary(raw):
+            # 非法输入：保留原值，内联提示，不弹模态框（避免与跨天检查重入）。
+            self.boundary_entry.delete(0, "end")
+            self.boundary_entry.insert(0, self.day_boundary)
+            self.boundary_hint.configure(text="格式应为 HH:MM（如 04:00），未应用")
+            return
+        if raw == self.day_boundary:
+            self.boundary_hint.configure(text="")
+            return
+        old = self.day_boundary
+        self.day_boundary = raw
+        cfg = self._current_config()
+        if not save_config(cfg):
+            # 写盘失败：回滚内存值，保持内存与磁盘一致。
+            self.day_boundary = old
+            self.boundary_entry.delete(0, "end")
+            self.boundary_entry.insert(0, old)
+            self.boundary_hint.configure(text="保存失败，设置未生效（请检查文件权限）")
+            return
+        self._saved_config = cfg
+        self.boundary_hint.configure(text="已应用")
+        # 日界线变化可能使逻辑日期前进或回退，重新判断一次跨天。
+        try:
+            clear_today_if_new_day()
+            refresh_next_due()
+        except (OSError, ValueError):
+            pass
+        self._refresh_header_date()
+        self.load_tasks()
+        self.load_timeline()
 
     def _on_autostart(self):
         enabled = bool(self.autostart_switch.get())
@@ -965,6 +1217,8 @@ class App:
             self._on_control()
 
     def _on_control(self, value=None):
+        if hasattr(self, "boundary_hint"):
+            self.boundary_hint.configure(text="")
         self.timer_topmost = bool(self.top_switch.get())
         self.timer_clickthrough = bool(self.click_switch.get())
         self.timer_alpha = round(
@@ -1005,6 +1259,30 @@ class App:
 
     def open_window(self, path):
         path = Path(path)
+        key = str(path)
+        # 单例：同一子窗口已打开则激活，避免多实例持有过期快照互相覆盖。
+        existing = self._child_windows.get(key)
+        if existing is not None:
+            window, child_app = existing
+            try:
+                if window.winfo_exists():
+                    # 激活前刷新子窗口快照，避免用打开时的旧数据覆盖外部修改。
+                    if child_app is not None and hasattr(child_app, "reload"):
+                        try:
+                            child_app.reload()
+                        except (OSError, ValueError, tk.TclError):
+                            pass
+                    window.deiconify()
+                    window.lift()
+                    window.focus_set()
+                    return
+            except tk.TclError:
+                pass
+
+        def refresh_all():
+            self.load_tasks()
+            self.load_timeline()
+
         uid = f"win_{path.stem}_{id(self)}"
         spec = importlib.util.spec_from_file_location(uid, str(path))
         module = importlib.util.module_from_spec(spec)
@@ -1012,30 +1290,158 @@ class App:
         top = tk.Toplevel(self.root)
         top.withdraw()
         top.transient(self.root)
-        module.App(top, on_confirm=self.load_tasks)
+        self._child_windows[key] = (top, None)
+
+        def on_destroy(event, k=key):
+            if event.widget is top:
+                self._child_windows.pop(k, None)
+
+        top.bind("<Destroy>", on_destroy, add="+")
+        top.protocol(
+            "WM_DELETE_WINDOW",
+            lambda k=key, w=top: self._close_child(k, w, refresh_all),
+        )
+        try:
+            child_app = module.App(top, on_confirm=refresh_all)
+            self._child_windows[key] = (top, child_app)
+        except Exception as exc:
+            self._child_windows.pop(key, None)
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+            messagebox.showerror(
+                "打开窗口失败", f"无法打开该窗口：{exc}", parent=self.root
+            )
+            return
+        top.update_idletasks()
+        top.deiconify()
+        # 居中必须在窗口映射（deiconify）之后，否则 FindWindowW 取不到句柄。
         if hasattr(module, "center_window"):
             module.center_window(top)
-        top.deiconify()
+
+    def _close_child(self, path, window, refresh=None):
+        self._child_windows.pop(path, None)
+        try:
+            window.destroy()
+        except tk.TclError:
+            pass
+        if refresh is not None:
+            try:
+                refresh()
+            except (OSError, ValueError, tk.TclError):
+                pass
 
     def load_tasks(self):
+        # 保留正在倒计时的任务行（连同窗口引用和「暂停」按钮状态），
+        # 避免刷新列表时把进行中的倒计时误变成「开始」。
+        # 按任务名收集旧行（同名任务可能有多个，不能只留最后一个），
+        # 刷新时逐个取用，避免同名行互相覆盖产生孤儿 widget。
+        old_by_name = {}
         for w in self.rows_widgets:
-            w.destroy()
-        self.rows_widgets = []
-        if self.empty_hint is not None:
-            self.empty_hint.destroy()
-            self.empty_hint = None
+            try:
+                if w.winfo_exists():
+                    old_by_name.setdefault(w.name, []).append(w)
+            except tk.TclError:
+                pass
+
+        lib = read_lib()
+        no_time_names = {
+            r[I_NAME].strip() for r in lib[1:]
+            if r[I_NAME].strip() and parse_time(r[I_TIME]) <= 0
+        }
+        wanted = []
         for row in read_rows()[1:]:
             if len(row) < 2 or not any(c.strip() for c in row):
                 continue
-            w = TaskRow(self.list.body, self, row[0].strip(), row[1].strip())
+            wanted.append((row[0].strip(), row[1].strip()))
+
+        new_widgets = []
+        for name, remain_text in wanted:
+            queue = old_by_name.get(name, [])
+            old = queue.pop(0) if queue else None
+            no_time = name in no_time_names
+            if old is not None and old.is_running() and old.no_time == no_time:
+                # 正在倒计时的行保留窗口状态；但若 CSV 里的剩余时间已变
+                # （例如用户在别处改了任务耗时），以 CSV 为准重新开始，
+                # 避免暂停时把旧值写回覆盖用户的修改。
+                if parse_time(remain_text) != old.total_seconds:
+                    old.discard_window()
+                    old.destroy()
+                    old = None
+                else:
+                    new_widgets.append(old)
+                    continue
+            if old is not None:
+                old.discard_window()
+                old.destroy()
+            w = TaskRow(self.list.body, self, name, remain_text,
+                        no_time=name in no_time_names)
             w.pack(fill="x", padx=4, pady=2)
-            self.rows_widgets.append(w)
+            new_widgets.append(w)
+
+        # 清理所有未被复用的旧行（包括同名中被覆盖的那些）
+        for queue in old_by_name.values():
+            for w in queue:
+                try:
+                    if w.winfo_exists():
+                        w.discard_window()
+                        w.destroy()
+                except tk.TclError:
+                    pass
+
+        self.rows_widgets = new_widgets
+        # 按目标顺序重新排列
+        for w in self.rows_widgets:
+            w.pack_forget()
+        for w in self.rows_widgets:
+            w.pack(fill="x", padx=4, pady=2)
+
+        if self.empty_hint is not None:
+            self.empty_hint.destroy()
+            self.empty_hint = None
         if not self.rows_widgets:
             self.empty_hint = ctk.CTkLabel(
                 self.list.body, text="（暂无今日任务，请先在「选择今日任务」中添加）",
-                font=ctk.CTkFont(size=15), text_color="#9aa6cf",
+                font=ctk.CTkFont(size=15), text_color="#7C766A",
             )
             self.empty_hint.pack(padx=12, pady=12)
+
+    def load_timeline(self):
+        """运行时生成时间轴：从今天起一年内，只显示加入时间轴的任务。"""
+        for w in self.timeline_list.body.winfo_children():
+            w.destroy()
+        head = tk.Frame(self.timeline_list.body, bg="#F1EEE6")
+        head.pack(fill="x", padx=2, pady=2)
+        for text, width in (("任务名称", 14), ("执行时间", 12), ("距离今天", 10)):
+            tk.Label(head, text=text, width=width, anchor="w", bg="#F1EEE6",
+                     fg="#7C766A",
+                     font=("Microsoft YaHei UI", 13, "bold")).pack(
+                side="left", padx=10, pady=6)
+
+        items = generate_timeline(read_lib())
+        if not items:
+            ctk.CTkLabel(
+                self.timeline_list.body, text="（暂无加入时间轴的任务）",
+                font=ctk.CTkFont(size=14), text_color="#7C766A",
+            ).pack(padx=10, pady=10)
+            return
+        for idx, (name, d) in enumerate(items):
+            row_bg = "#FFFFFF" if idx % 2 == 0 else "#FBFAF7"
+            line = tk.Frame(self.timeline_list.body, bg=row_bg)
+            line.pack(fill="x", padx=2, pady=1)
+            tk.Label(line, text=name, width=14, anchor="w", bg=row_bg,
+                     fg="#2E2B26",
+                     font=("Microsoft YaHei UI", 13)).pack(side="left", padx=10, pady=5)
+            tk.Label(line, text=d.isoformat(), width=12, anchor="w", bg=row_bg,
+                     fg="#2E2B26",
+                     font=("Microsoft YaHei UI", 13)).pack(side="left", padx=6, pady=5)
+            days = (d - date.fromisoformat(logical_today())).days
+            countdown = "今天" if days == 0 else f"{days}天后"
+            tk.Label(line, text=countdown, width=10, anchor="w", bg=row_bg,
+                     foreground=("#C0503E" if days <= 0 else
+                                 "#C4704A" if days <= 3 else "#7C766A"),
+                     font=("Microsoft YaHei UI", 13)).pack(side="left", padx=6, pady=5)
 
     def update_csv(self, name, text):
         rows = read_rows()
@@ -1049,6 +1455,7 @@ class App:
         complete_task(row_widget.name)
         self.on_dialog_closed()
         self.load_tasks()
+        self.load_timeline()
 
     def hide_to_tray(self):
         """点关闭按钮时隐藏到托盘，不退出程序。"""
@@ -1066,22 +1473,29 @@ class App:
         center_window(self.root)
 
     def quit_app(self):
-        """真正退出：停掉托盘、写回配置、关闭窗口。"""
+        """真正退出：暂停并写回倒计时、停掉托盘、写回配置、关闭窗口。"""
+        timer = self.active_timer
+        if timer is not None:
+            try:
+                if timer.winfo_exists() and not timer._done:
+                    timer.pause()
+            except (tk.TclError, AttributeError, OSError):
+                pass
+        self.active_timer = None
+        self.active_dialogs = []
         if self.tray is not None:
             self.tray.stop()
-        if self._persist_job is not None:
-            try:
-                self.root.after_cancel(self._persist_job)
-            except (tk.TclError, ValueError):
-                pass
         save_config(self._current_config())
         self.root.destroy()
 
 
 def main():
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    ctk.set_appearance_mode("light")
+    ctk.set_default_color_theme(str(BASE_DIR / "warm_light.json"))
+    from ui_theme import apply_ttk_theme
+
     root = ctk.CTk()
+    apply_ttk_theme(root)
     try:
         root.iconbitmap(str(BASE_DIR / "app.ico"))
     except Exception:

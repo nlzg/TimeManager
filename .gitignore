@@ -1,0 +1,23 @@
+# 用户真实数据（绝不上传）
+DoneOnceTasks.csv
+done_minutes.txt
+last_clear.txt
+timer_config.json
+TaskLibrary/TaskList.csv
+DailyTasks/TodayTasks.csv
+DailyTasks/FixedTasks.csv
+WishList/WishList.csv
+
+# 打包产物（含真实数据，绝不上传）
+dist/
+build/
+_pack_backup/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 系统/编辑器杂项
+Thumbs.db
+.DS_Store
+*.log

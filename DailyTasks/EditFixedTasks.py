@@ -1,4 +1,4 @@
-"""编辑固定任务窗口（行内编辑，逻辑参考 EditTaskLibrary.py）。
+﻿"""编辑固定任务窗口（行内编辑，逻辑参考 EditTaskLibrary.py）。
 
 固定任务逐行展示，默认只读；点行尾「编辑」后该行字段可直接修改，
 按钮变成「确认」；点「确认」保存并回到只读。点「删除」移除任务。
@@ -15,6 +15,11 @@ import io
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+
+from pathlib import Path as _Path
+import sys as _sys
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
 
 
 class _RECT(ctypes.Structure):
@@ -48,7 +53,7 @@ def read_rows():
     if not CSV_PATH.exists():
         return [HEADERS]
     raw = CSV_PATH.read_bytes()
-    rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    rows = list(csv.reader(io.StringIO(decode_csv_bytes(raw))))
     return rows if rows else [HEADERS]
 
 
@@ -64,7 +69,8 @@ class ScrollArea(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
         self.canvas = tk.Canvas(self, highlightthickness=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        from ui_theme import create_scrollbar
+        self.scrollbar = create_scrollbar(self, self.canvas)
         self.body = ttk.Frame(self.canvas)
         self.body.bind(
             "<Configure>",
@@ -74,11 +80,13 @@ class ScrollArea(ttk.Frame):
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
+        from ui_theme import bind_mousewheel
+        bind_mousewheel(self.canvas, self.body)
 
 
 class TaskRow(tk.Frame):
     def __init__(self, master, app, index, values, editing=False):
-        super().__init__(master, bg="#ffffff")
+        super().__init__(master, bg="#FFFFFF")
         self.app = app
         self.index = index
         self.editing = False
@@ -90,7 +98,7 @@ class TaskRow(tk.Frame):
                 textvariable=var,
                 width=COL_WIDTH[i],
                 state="disabled",
-                disabledbackground="#ffffff",
+                disabledbackground="#FFFFFF",
                 disabledforeground="#000000",
                 relief="flat",
                 bd=0,
@@ -148,12 +156,12 @@ class App:
         scroll.pack(fill="both", expand=True, padx=12, pady=(12, 4))
         self.scroll = scroll
 
-        header = tk.Frame(scroll.body, bg="#f0f0f0")
+        header = tk.Frame(scroll.body, bg="#F1EEE6")
         header.pack(fill="x", padx=4, pady=2)
         for i, h in enumerate(HEADERS):
-            tk.Label(header, text=h, width=COL_WIDTH[i], anchor="w", bg="#f0f0f0",
+            tk.Label(header, text=h, width=COL_WIDTH[i], anchor="w", bg="#F1EEE6",
                      font=("Microsoft YaHei", 14, "bold")).grid(row=0, column=i, padx=4, pady=4)
-        tk.Label(header, text="操作", bg="#f0f0f0", font=("Microsoft YaHei", 14, "bold")).grid(
+        tk.Label(header, text="操作", bg="#F1EEE6", font=("Microsoft YaHei", 14, "bold")).grid(
             row=0, column=len(HEADERS), columnspan=2, padx=4, pady=4
         )
 
@@ -218,6 +226,7 @@ class App:
 
 def main():
     root = tk.Tk()
+    apply_ttk_theme(root)
     root.withdraw()
     App(root)
     root.update_idletasks()

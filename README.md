@@ -2,6 +2,8 @@
 
 一个帮你安排重复事务、管理每日任务的 Windows 桌面软件。数据全部保存在本地，不联网。
 
+**项目主页（公开仓库）**：https://github.com/nlzg/TimeManager
+
 ## 它解决什么问题
 
 多数待办软件只帮你「列出要做的事」，但不回答一个很实际的问题：**今天这些事，到底装不装得下？**
@@ -28,13 +30,13 @@
 
 ![主窗口](screenshots/01-main.png)
 
-**选择今日任务**：顶部直接显示「今日剩余时间」，任务按紧急程度排序（逾期标红）
-
-![选择今日任务](screenshots/03-select-today.png)
-
 **编辑任务库**：按周期从短到长排列，支持按天/周/月/年/不重复五种规则
 
 ![编辑任务库](screenshots/02-task-library.png)
+
+**选择今日任务**：顶部直接显示「今日剩余时间」，任务按紧急程度排序（逾期标红）
+
+![选择今日任务](screenshots/03-select-today.png)
 
 **愿望清单**：未开始 / 进行中 / 已完成 三栏看板
 
@@ -48,7 +50,7 @@
 
 本项目是公开仓库，任何人都能下载：
 
-1. 打开项目主页：<https://github.com/nlzg/TimeManager>
+1. 打开项目主页：https://github.com/nlzg/TimeManager
 2. 在文件列表里找到 **`时间管理_安装包.exe`**（约 22 MB），点进去后点 **Download**（或 Raw 后右键另存为）
 3. 双击安装包，按提示安装。默认装在 `C:\Program Files\时间管理`，安装时可改路径
 4. 安装向导里可勾选「创建桌面快捷方式」「创建开始菜单快捷方式」
@@ -169,4 +171,4 @@ python MainWindow.py
 
 如果你是开发者，想了解内部设计、数据格式和打包细节，请看同目录下的 `设计方案.md`。
 
-项目地址：<https://github.com/nlzg/TimeManager>（公开仓库，欢迎反馈问题）。
+项目地址：https://github.com/nlzg/TimeManager（公开仓库，欢迎反馈问题）。

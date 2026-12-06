@@ -20,6 +20,7 @@ from pathlib import Path as _Path
 import sys as _sys
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
+import paths
 
 
 class _RECT(ctypes.Structure):
@@ -44,7 +45,7 @@ def center_window(win):
         pass
 
 
-CSV_PATH = Path(__file__).resolve().parent / "FixedTasks.csv"
+CSV_PATH = paths.ensure_data_dir() / "DailyTasks" / "FixedTasks.csv"
 HEADERS = ["TaskName", "TimeSpent"]
 COL_WIDTH = [20, 14]
 

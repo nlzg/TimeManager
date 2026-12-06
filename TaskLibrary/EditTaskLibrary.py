@@ -31,6 +31,9 @@ from pathlib import Path as _Path
 import sys as _sys
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
+import paths
+
+CSV_PATH = paths.ensure_data_dir() / "TaskLibrary" / "TaskList.csv"
 
 
 class _RECT(ctypes.Structure):
@@ -55,7 +58,6 @@ def center_window(win):
         pass
 
 
-CSV_PATH = HERE / "TaskList.csv"
 COL_WIDTH = [16, 12, 11, 16, 18, 18, 12]
 HEADER_LABELS = ["任务名称", "任务耗时", "循环类型", "循环参数", "上次执行时间", "下次执行时间", "加入时间轴"]
 HINT = (

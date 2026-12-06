@@ -27,6 +27,11 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import paths  # noqa: E402
+
 DEFAULT_DAY_BOUNDARY = "00:00"
 
 HEADERS = [
@@ -69,12 +74,9 @@ def normalize_day_boundary(text):
 
 
 def _default_config_path():
-    """配置路径：打包后为 PyInstaller 解压目录，源码下为项目根目录。"""
-    if getattr(sys, "frozen", False):
-        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
-    else:
-        base = Path(__file__).resolve().parent.parent
-    return base / "timer_config.json"
+    """配置路径：始终指向可写数据目录（打包后为 APPDATA）。"""
+    paths.ensure_data_dir()
+    return paths.data_dir() / "timer_config.json"
 
 
 def read_day_boundary(config_path=None):
@@ -105,8 +107,9 @@ def logical_today(config_path=None, now=None, boundary=None):
 
 
 def _default_data_path(name):
-    """数据文件路径：打包后为 PyInstaller 解压目录，源码下为项目根目录。"""
-    return _default_config_path().parent / name
+    """数据文件路径：始终指向可写数据目录。"""
+    paths.ensure_data_dir()
+    return paths.data_dir() / name
 
 
 def read_done_minutes(path=None):

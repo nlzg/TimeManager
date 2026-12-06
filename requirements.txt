@@ -1,0 +1,20 @@
+# TimeManager 运行依赖
+# 版本锁定为项目作者本机 Python 3.13 + Windows 实测通过的组合，
+# 用 pip install -r requirements.txt 可复现同一环境。
+#
+# 直接依赖（代码里 import 的第三方库）：
+customtkinter==6.0.0   # 界面控件库（MainWindow.py / ui_theme.py）
+pystray==0.19.5        # 系统托盘图标（MainWindow.py）
+Pillow==12.0.0         # 托盘图标图像处理（MainWindow.py）
+
+# 传递依赖（上面三个库需要，pip 会自动安装；此处锁定版本保证一致）：
+darkdetect==0.8.0      # customtkinter 依赖：检测系统亮/暗色主题
+packaging              # customtkinter 依赖：版本解析
+six==1.17.0            # pystray 依赖：Python 2/3 兼容工具
+
+# 说明：
+# - Python 3.13 自带 tkinter，无需在此列出。
+# - winreg / winsound / ctypes 均为 Python 标准库，无需安装。
+# - 打包成 exe 还需要 PyInstaller，但它只在开发打包时用，不属于运行依赖：
+#     pip install pyinstaller==6.18.0
+# - psutil / pywin32 曾用在本项目早期版本，当前代码已不再使用，故不列入。

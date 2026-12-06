@@ -17,9 +17,9 @@ from pathlib import Path as _Path
 import sys as _sys
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
+import paths
 
-HERE = Path(__file__).resolve().parent
-CSV_PATH = HERE.parent / "DoneOnceTasks.csv"
+CSV_PATH = paths.ensure_data_dir() / "DoneOnceTasks.csv"
 HEADERS = ["TaskName", "DoneDate"]
 COL_WIDTH = [20, 16]
 

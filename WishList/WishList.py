@@ -20,9 +20,9 @@ from pathlib import Path as _Path
 import sys as _sys
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
+import paths
 
-HERE = Path(__file__).resolve().parent
-CSV_PATH = HERE / "WishList.csv"
+CSV_PATH = paths.ensure_data_dir() / "WishList" / "WishList.csv"
 HEADERS = ["TaskName", "Status"]
 STATUS_TODO, STATUS_DOING, STATUS_DONE = "未开始", "进行中", "已完成"
 COLS = (STATUS_TODO, STATUS_DOING, STATUS_DONE)
@@ -86,7 +86,12 @@ class ScrollArea(ttk.Frame):
             "<Configure>",
             lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
         )
-        self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self._win_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        # 让内容宽度始终跟随画布宽度，否则行内的按钮会被画布右边界裁掉
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfigure(self._win_id, width=e.width),
+        )
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
@@ -99,7 +104,7 @@ class App:
         self.root = root
         self.on_confirm = on_confirm
         root.title("愿望清单")
-        root.geometry("900x620")
+        root.geometry("1200x700")
         self.rows = read_rows()
         self.columns = {}
 
@@ -154,23 +159,28 @@ class App:
                 name, cur = row
                 line = ttk.Frame(area.body)
                 line.pack(fill="x", padx=4, pady=3)
-                tk.Label(line, text=name, width=14, anchor="w", wraplength=180,
-                         font=("Microsoft YaHei", 12)).pack(side="left", padx=4, pady=4)
+                # 按钮先靠右占位，名称占满剩余宽度并允许换行，避免被挤出列外。
                 if cur == STATUS_TODO:
-                    ttk.Button(line, text="开始", width=9,
+                    ttk.Button(line, text="开始", width=7,
                                command=lambda n=name: self.move(n, STATUS_DOING)
-                               ).pack(side="right", padx=2)
+                               ).pack(side="right", padx=2, pady=4)
                 elif cur == STATUS_DOING:
-                    ttk.Button(line, text="完成", width=8,
+                    ttk.Button(line, text="完成", width=7,
                                command=lambda n=name: self.move(n, STATUS_DONE)
-                               ).pack(side="right", padx=2)
-                    ttk.Button(line, text="取消开始", width=11,
+                               ).pack(side="right", padx=2, pady=4)
+                    ttk.Button(line, text="取消开始", width=9,
                                command=lambda n=name: self.move(n, STATUS_TODO)
-                               ).pack(side="right", padx=2)
+                               ).pack(side="right", padx=2, pady=4)
                 else:
-                    ttk.Button(line, text="取消已完成", width=13,
+                    ttk.Button(line, text="取消已完成", width=11,
                                command=lambda n=name: self.move(n, STATUS_DOING)
-                               ).pack(side="right", padx=2)
+                               ).pack(side="right", padx=2, pady=4)
+                lbl = tk.Label(line, text=name, anchor="w", wraplength=120,
+                               font=("Microsoft YaHei", 12))
+                lbl.pack(side="left", fill="x", expand=True, padx=4, pady=4)
+                # 换行宽度跟随实际可用宽度，窗口放大后长名称也能完整显示
+                lbl.bind("<Configure>", lambda e, w=lbl: w.configure(
+                    wraplength=max(80, e.width - 8)))
 
     def add_task(self):
         name = self.entry.get().strip()

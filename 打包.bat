@@ -30,6 +30,7 @@ echo 正在打包时间管理软件...
   --add-data "app.png;." ^
   --add-data "warm_light.json;." ^
   --add-data "ui_theme.py;." ^
+  --add-data "paths.py;." ^
   --add-data "TaskLibrary;TaskLibrary" ^
   --add-data "DailyTasks;DailyTasks" ^
   --add-data "WishList;WishList" ^

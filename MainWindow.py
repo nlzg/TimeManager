@@ -14,15 +14,19 @@ import ctypes
 import importlib.util
 import io
 import json
+import math
 import re
 import subprocess
 import sys
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from ctypes import wintypes
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import colorchooser, messagebox, ttk
+
+import paths
 
 import customtkinter as ctk
 import pystray
@@ -79,20 +83,15 @@ def center_window(win):
         pass
 
 
-def app_dir():
-    """数据目录：源码时为脚本目录，打包后为 PyInstaller 解压目录。"""
-    if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
-    return Path(__file__).resolve().parent
+BASE_DIR = paths.resource_dir()   # 只读资源：图标、主题、子窗口源码
+DATA_DIR = paths.ensure_data_dir()  # 可写数据：首次运行自动迁移历史数据
 
-
-BASE_DIR = app_dir()
-TODAY_CSV = BASE_DIR / "DailyTasks" / "TodayTasks.csv"
-LIB_CSV = BASE_DIR / "TaskLibrary" / "TaskList.csv"
-DONE_CSV = BASE_DIR / "DoneOnceTasks.csv"
-CONFIG_PATH = BASE_DIR / "timer_config.json"
-LAST_CLEAR_PATH = BASE_DIR / "last_clear.txt"
-DONE_MINUTES_PATH = BASE_DIR / "done_minutes.txt"
+TODAY_CSV = DATA_DIR / "DailyTasks" / "TodayTasks.csv"
+LIB_CSV = DATA_DIR / "TaskLibrary" / "TaskList.csv"
+DONE_CSV = DATA_DIR / "DoneOnceTasks.csv"
+CONFIG_PATH = DATA_DIR / "timer_config.json"
+LAST_CLEAR_PATH = DATA_DIR / "last_clear.txt"
+DONE_MINUTES_PATH = DATA_DIR / "done_minutes.txt"
 
 sys.path.insert(0, str(BASE_DIR / "TaskLibrary"))
 from repeat_utils import (  # noqa: E402
@@ -487,6 +486,10 @@ class NumberWindow(tk.Toplevel):
         self.task_name = task_name
         self.remaining = max(int(total_seconds), 0)
         self.total = max(self.remaining, 1)
+        # 绝对时钟基准：剩余秒数由「结束时刻 − 当前时刻」现算，
+        # 不再靠每秒 self.remaining -= 1 累加，避免休眠/卡顿/后台节流导致走慢。
+        self._wall_end = time.time() + self.remaining
+        self._mono_end = time.monotonic() + self.remaining
         self.on_pause = on_pause
         self.on_complete = on_complete
         self.font_family = font_family
@@ -557,6 +560,16 @@ class NumberWindow(tk.Toplevel):
     def update_display(self):
         self.label.configure(text=self.hms())
 
+    def compute_remaining(self):
+        """按绝对结束时刻计算剩余秒数，向上取整保证显示不早于实际归零。
+
+        同时参考墙上时钟与单调时钟：单调时钟防系统时间被改动，
+        墙上时钟覆盖休眠（部分系统单调时钟在休眠期间不推进）。
+        """
+        left_wall = self._wall_end - time.time()
+        left_mono = self._mono_end - time.monotonic()
+        return max(0, int(math.ceil(min(left_wall, left_mono))))
+
     def _beep(self):
         try:
             import winsound
@@ -567,7 +580,7 @@ class NumberWindow(tk.Toplevel):
     def tick(self):
         if getattr(self, "_done", False):
             return
-        self.remaining -= 1
+        self.remaining = self.compute_remaining()
         if self.remaining <= 0:
             self.remaining = 0
             self.update_display()
@@ -590,6 +603,7 @@ class NumberWindow(tk.Toplevel):
     def pause(self):
         if self._done:
             return
+        self.remaining = self.compute_remaining()
         self._done = True
         self._cancel_timers()
         self.destroy()
@@ -948,6 +962,35 @@ class App:
                 fill="x", padx=12, pady=2
             )
 
+        ctk.CTkLabel(left, text="数据存放位置", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color="#C4704A").pack(anchor="w", pady=(14, 6), padx=16)
+        data_row = ctk.CTkFrame(left, fg_color="transparent")
+        data_row.pack(fill="x", padx=12, pady=2)
+        self.data_dir_entry = ctk.CTkEntry(
+            data_row, font=ctk.CTkFont(size=11), placeholder_text="数据目录路径"
+        )
+        self.data_dir_entry.insert(0, str(paths.data_dir()))
+        self.data_dir_entry.bind("<KeyRelease>", lambda e: self._refresh_data_dir_hint())
+        self.data_dir_entry.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            data_row, text="浏览", width=48, height=28,
+            font=ctk.CTkFont(size=12), corner_radius=8,
+            fg_color="#F1EEE6", hover_color="#E6E1D6", text_color="#2E2B26",
+            command=self._browse_data_dir,
+        ).pack(side="left", padx=(4, 0))
+        ctk.CTkButton(
+            data_row, text="应用", width=48, height=28,
+            font=ctk.CTkFont(size=12), corner_radius=8,
+            command=self._apply_data_dir,
+        ).pack(side="left", padx=(4, 0))
+        self.data_dir_hint = ctk.CTkLabel(
+            left, text="当前：\n改完后需重启程序生效；旧数据会自动复制到新位置",
+            font=ctk.CTkFont(size=11), text_color="#7C766A",
+            wraplength=232, justify="left",
+        )
+        self._refresh_data_dir_hint()
+        self.data_dir_hint.pack(anchor="w", padx=14, pady=(2, 0))
+
         self.autostart_switch = ctk.CTkSwitch(
             left, text="开机自动启动", font=ctk.CTkFont(size=14),
             command=self._on_autostart,
@@ -1182,6 +1225,50 @@ class App:
         self._refresh_header_date()
         self.load_tasks()
         self.load_timeline()
+
+    def _refresh_data_dir_hint(self):
+        current = paths.data_dir()
+        self.data_dir_hint.configure(
+            text=f"当前：{current}\n改完后需重启程序生效；旧数据会自动复制到新位置"
+        )
+
+    def _browse_data_dir(self):
+        from tkinter import filedialog
+        current = self.data_dir_entry.get().strip() or str(paths.data_dir())
+        chosen = filedialog.askdirectory(
+            title="选择数据存放目录", initialdir=current, parent=self.root
+        )
+        if chosen:
+            self.data_dir_entry.delete(0, "end")
+            self.data_dir_entry.insert(0, chosen)
+            self._refresh_data_dir_hint()
+
+    def _apply_data_dir(self):
+        raw = self.data_dir_entry.get().strip().strip('"')
+        if not raw:
+            self.data_dir_hint.configure(text="路径不能为空")
+            return
+        try:
+            new_dir = Path(raw).expanduser()
+        except (OSError, ValueError):
+            self.data_dir_hint.configure(text="路径格式不对，未应用")
+            return
+        old_dir = paths.data_dir()
+        if new_dir.resolve() == old_dir.resolve():
+            self.data_dir_hint.configure(text="已经是当前目录")
+            return
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            copied = paths.migrate_data(old_dir, new_dir)
+        except OSError as exc:
+            self.data_dir_hint.configure(text=f"迁移失败：{exc}")
+            return
+        if not paths.set_custom_data_dir(new_dir):
+            self.data_dir_hint.configure(text="保存失败（注册表被拦截）")
+            return
+        self.data_dir_hint.configure(
+            text=f"当前：{new_dir}\n已复制 {copied} 个数据文件，重启程序后生效"
+        )
 
     def _on_autostart(self):
         enabled = bool(self.autostart_switch.get())

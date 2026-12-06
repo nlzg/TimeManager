@@ -42,9 +42,6 @@ def center_window(win):
 
 
 BASE_DIR = Path(__file__).resolve().parent
-LIB_CSV = BASE_DIR.parent / "TaskLibrary" / "TaskList.csv"
-TODAY_CSV = BASE_DIR / "TodayTasks.csv"
-FIXED_CSV = BASE_DIR / "FixedTasks.csv"
 
 sys.path.insert(0, str(BASE_DIR.parent / "TaskLibrary"))
 from repeat_utils import (  # noqa: E402
@@ -56,6 +53,12 @@ from pathlib import Path as _Path
 import sys as _sys
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from ui_theme import apply_ttk_theme, PALETTE as _P, decode_csv_bytes
+import paths
+
+_DATA_DIR = paths.ensure_data_dir()
+LIB_CSV = _DATA_DIR / "TaskLibrary" / "TaskList.csv"
+TODAY_CSV = _DATA_DIR / "DailyTasks" / "TodayTasks.csv"
+FIXED_CSV = _DATA_DIR / "DailyTasks" / "FixedTasks.csv"
 
 TODAY_TOTAL_MIN = 24 * 60
 

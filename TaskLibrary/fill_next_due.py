@@ -11,8 +11,11 @@ import sys
 from pathlib import Path
 
 _LIB_DIR = str(Path(__file__).resolve().parent)
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+for _p in (_ROOT_DIR, _LIB_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import paths  # noqa: E402
 from repeat_utils import recalc_rows, upgrade_rows  # noqa: E402
 
 
@@ -31,7 +34,7 @@ def read_rows(path):
 
 
 def main():
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("TaskList.csv")
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else paths.ensure_data_dir() / "TaskLibrary" / "TaskList.csv"
     rows, has_bom = read_rows(path)
     if not rows:
         raise ValueError("CSV 为空")

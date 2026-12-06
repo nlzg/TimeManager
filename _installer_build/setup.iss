@@ -4,7 +4,7 @@
 #define MyAppExeName "时间管理.exe"
 
 [Setup]
-AppId={{8F3A2C71-5D64-4E9B-9F2A-7C1D0E6B4A33}
+AppId={{A7E3D5B1-9C24-4F08-B6E1-3D5A7C9E2F64}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
